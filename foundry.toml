@@ -4,5 +4,6 @@ test = "test"
 out = "out"
 libs = []
 bytecode_hash = "none"
+include_paths = ["/"]
 
 fs_permissions = [{ access = "read", path = "./cfg.json" }]
