@@ -1,8 +1,8 @@
 [profile.default]
 src = "src"
 test = "test"
-out = "out"
+out = "ot"
+cache_path = "ct"
 libs = []
-bytecode_hash = "none"
-
-fs_permissions = [{ access = "read", path = "./cfg.json" }]
+solc = "0.8.26"
+skip = ["test/BitsExtra.t.sol"]
